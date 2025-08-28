@@ -1,60 +1,60 @@
 /**
- * Holiday Email Automation for Adam's (with Subject/Body/Recipient overrides)
+ * Holiday Email Automation for Adam's (resend-enabled)
  * Columns:
  *  A Holiday | B Day | C Observed | D Send On | E SubjectOverride | F BodyOverride(HTML) | G Recipients | H Sent
- *
- * Changes:
- * - shouldSendToday: now fires ONLY when D == today (exact date match)
- * - Removed HR BCC from CONFIG and sendOrDraft_
- * - parseRecipients_: robust multi-email parsing: commas/semicolons/newlines supported
  */
 
 const CONFIG = {
   SHEET_NAME: 'Sheet1',
   HEADER_ROW: 1,
   START_ROW: 2,
-  COL: { A:1, B:2, C:3, D:4, E:5, F:6, G:7, H:8 }, // note H = Sent
+  COL: { A:1, B:2, C:3, D:4, E:5, F:6, G:7, H:8 },
+
   EMAIL: {
-    fallbackTo: 'company@yourdomain.com', // used if G is blank
-    draftOnly: false
+    fallbackTo: 'company@yourdomain.com', // used if column G is blank
+    bcc: '',                               // optional
+    draftOnly: false                       // true => create drafts
   },
-  OVERVIEW_TABLE_RANGE: 'A3:C9'
+
+  OVERVIEW_TABLE_RANGE: 'A3:C9',
+
+  POLICY: {
+    FOLDER_NAME: 'Holiday Email Automation',
+    DOC_NAME: "Current Adam's Holiday Policy"
+  }
 };
 
 function runHolidayEmailer() {
   const sh = SpreadsheetApp.getActive().getSheetByName(CONFIG.SHEET_NAME);
   if (!sh) throw new Error(`Sheet "${CONFIG.SHEET_NAME}" not found.`);
+
   const lastRow = sh.getLastRow();
   if (lastRow < CONFIG.START_ROW) return;
 
-  const rng = sh.getRange(
-    CONFIG.START_ROW,
-    CONFIG.COL.A,
-    lastRow - CONFIG.START_ROW + 1,
-    CONFIG.COL.H
-  ).getValues();
+  const data = sh
+    .getRange(CONFIG.START_ROW, CONFIG.COL.A, lastRow - CONFIG.START_ROW + 1, CONFIG.COL.H)
+    .getValues();
 
-  const today = new Date(); normalizeToDate(today);
+  const today = new Date(); normalizeToDate_(today);
 
-  rng.forEach((row, i) => {
+  data.forEach((row, i) => {
     const r = CONFIG.START_ROW + i;
 
-    const holiday = toStr(row[CONFIG.COL.A - 1]).trim();
-    const dayStr  = toStr(row[CONFIG.COL.B - 1]).trim();
-    const obsStr  = toStr(row[CONFIG.COL.C - 1]).trim();
+    const holiday = toStr_(row[CONFIG.COL.A - 1]).trim();
+    const dayStr  = toStr_(row[CONFIG.COL.B - 1]).trim();
+    const obsStr  = toStr_(row[CONFIG.COL.C - 1]).trim();
     const sendVal = row[CONFIG.COL.D - 1];
-    const subjOv  = toStr(row[CONFIG.COL.E - 1]);
-    const bodyOv  = toStr(row[CONFIG.COL.F - 1]);
-    const recips  = toStr(row[CONFIG.COL.G - 1]);
-    const sentVal = toStr(row[CONFIG.COL.H - 1]);
+    const subjOv  = toStr_(row[CONFIG.COL.E - 1]);
+    const bodyOv  = toStr_(row[CONFIG.COL.F - 1]);
+    const recips  = toStr_(row[CONFIG.COL.G - 1]);
+    const sentVal = toStr_(row[CONFIG.COL.H - 1]); // NOTE: we no longer skip if this has content
 
     if (!holiday) return;
-    if (sentVal) return; // already sent
     if (holiday.toLowerCase() === 'juneteenth') return; // skip per request
-    if (!shouldSendToday(sendVal, today)) return;
+    if (!shouldSendToday_(sendVal, today)) return;
 
-    // Build subject/body (or Overview special)
     let subject, htmlBody;
+
     if (holiday.toLowerCase() === 'overview') {
       ({ subject, htmlBody } = composeOverviewEmail_(sh));
     } else {
@@ -64,24 +64,27 @@ function runHolidayEmailer() {
 
     // Apply overrides
     if (subjOv.trim()) subject = subjOv.trim();
-    if (bodyOv.trim()) htmlBody = bodyOv; // treat as raw HTML override
+    if (bodyOv.trim()) htmlBody = bodyOv;
 
-    // Resolve recipients from column G (fallback if blank)
-    const toList = parseRecipients_(recips) || CONFIG.EMAIL.fallbackTo;
+    // Resolve recipients
+    const to = parseRecipients_(recips) || CONFIG.EMAIL.fallbackTo;
 
-    sendOrDraft_(toList, subject, htmlBody);
+    sendOrDraft_(to, subject, htmlBody);
 
-    // mark sent in column H
-    sh.getRange(r, CONFIG.COL.H).setValue(`SENT ${formatIso_(new Date())}`);
+    // OVERWRITE stamp in H (mark as RESENT if previously stamped)
+    const stampLabel = sentVal ? 'RESENT' : 'SENT';
+    sh.getRange(r, CONFIG.COL.H).setValue(`${stampLabel} ${formatIso_(new Date())}`);
   });
 }
 
-/* ---------- Compose emails ---------- */
+/* =========================
+   Email composition
+   ========================= */
 
 function composeHolidayEmail_(holiday, dayStr, obsStr) {
   const red = (txt) => `<span style="color:#d00;font-weight:700;">${escapeHtml_(txt)}</span>`;
-  let headline;
 
+  let headline;
   if (dayStr.includes('-') && obsStr.includes('-')) {
     const [d1, d2] = dayStr.split('-').map(s => s.trim());
     const [c1, c2] = obsStr.split('-').map(s => s.trim());
@@ -91,21 +94,25 @@ function composeHolidayEmail_(holiday, dayStr, obsStr) {
   }
 
   const subject = makeSubject_(holiday, dayStr, obsStr);
+  const policyBlock = getPolicyHtml_();
+
   const htmlBody = `
     <div style="font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.5">
       <p>Hello everyone,</p>
       <p>${headline}</p>
-      ${policyHtml_()}
+      ${policyBlock}
     </div>
   `;
   return { subject, htmlBody };
 }
 
 function composeOverviewEmail_(sheet) {
-  const values = sheet.getRange(CONFIG.OVERVIEW_TABLE_RANGE).getValues(); // A3:C9
+  const range = sheet.getRange(CONFIG.OVERVIEW_TABLE_RANGE);
+  const values = range.getValues(); // [ [Holiday, Day, Observed], ... ]
+
   const years = [];
-  values.forEach(r => {
-    const m = toStr(r[2]).match(/\b(19|20)\d{2}\b/);
+  values.forEach(row => {
+    const m = toStr_(row[2]).match(/\b(19|20)\d{2}\b/);
     if (m) years.push(m[0]);
   });
   const year = years.length ? mode_(years) : '';
@@ -134,35 +141,50 @@ function makeSubject_(holiday, dayStr, obsStr) {
   return `${holiday} Observed ${dayStr}, ${obsStr}`;
 }
 
-/* ---------- Send/Draft ---------- */
+/* =========================
+   Policy HTML loader
+   ========================= */
 
-function sendOrDraft_(toAddr, subject, htmlBody) {
-  const opts = { htmlBody };
-  // (HR BCC removed)
-  if (CONFIG.EMAIL.draftOnly) {
-    GmailApp.createDraft(toAddr, subject, ' ', opts);
-  } else {
-    GmailApp.sendEmail(toAddr, subject, ' ', opts);
+function getPolicyHtml_() {
+  try {
+    const html = fetchPolicyHtmlFromDoc_();
+    return extractBodyHtml_(html) || html || defaultPolicyHtml_();
+  } catch (err) {
+    Logger.log('Policy load failed: ' + err);
+    return defaultPolicyHtml_();
   }
 }
 
-/* ---------- Utilities ---------- */
+function fetchPolicyHtmlFromDoc_() {
+  const folderIt = DriveApp.getFoldersByName(CONFIG.POLICY.FOLDER_NAME);
+  if (!folderIt.hasNext()) throw new Error('Folder not found: ' + CONFIG.POLICY.FOLDER_NAME);
+  const folder = folderIt.next();
+  const files = folder.getFilesByName(CONFIG.POLICY.DOC_NAME);
+  if (!files.hasNext()) throw new Error('Doc not found: ' + CONFIG.POLICY.DOC_NAME);
+  const file = files.next();
+  const fileId = file.getId();
 
-// Accepts commas, semicolons, or newlines; trims; returns a comma-joined string for Gmail
-function parseRecipients_(s) {
-  const parts = toStr(s).split(/[,\n;]+/).map(v => v.trim()).filter(Boolean);
-  return parts.length ? parts.join(',') : '';
+  if (typeof Drive !== 'undefined' && Drive.Files && Drive.Files.export) {
+    return Drive.Files.export(fileId, 'text/html').getBlob().getDataAsString('UTF-8');
+  }
+
+  const url = 'https://www.googleapis.com/drive/v3/files/' + fileId + '/export?mimeType=text/html';
+  const resp = UrlFetchApp.fetch(url, {
+    headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() },
+    muteHttpExceptions: true
+  });
+  const code = resp.getResponseCode();
+  if (code >= 200 && code < 300) return resp.getContentText('UTF-8');
+  throw new Error('Drive export failed: ' + code + ' ' + resp.getContentText().slice(0, 200));
 }
 
-function htmlTable_(rows, headers) {
-  const thead = headers
-    ? `<thead><tr>${headers.map(h=>`<th style="text-align:left;border:1px solid #ddd;padding:6px;background:#f8f8f8">${escapeHtml_(h)}</th>`).join('')}</tr></thead>`
-    : '';
-  const tbody = rows.map(r => `<tr>${r.map(c=>`<td style="border:1px solid #ddd;padding:6px">${escapeHtml_(toStr(c))}</td>`).join('')}</tr>`).join('');
-  return `<table style="border-collapse:collapse;margin:8px 0 16px 0">${thead}<tbody>${tbody}</tbody></table>`;
+function extractBodyHtml_(html) {
+  if (!html) return '';
+  const m = html.match(/<body[^>]*>([\s\S]*?)<\/body>/i);
+  return m ? m[1] : html;
 }
 
-function policyHtml_() {
+function defaultPolicyHtml_() {
   return `
   <p><u><strong>Adam's Holiday Policy:</strong></u></p>
 
@@ -185,51 +207,104 @@ function policyHtml_() {
   </ul>
 
   <p>If you have any questions about your schedule, please contact your manager. Any other questions, please let HR know.</p>
-  <p>Enjoy your long holiday weekend!</p>
-  `;
+  <p>Enjoy your long holiday weekend!</p>`;
 }
 
-function shouldSendToday(val, today) {
+/* =========================
+   Send / Draft
+   ========================= */
+
+function sendOrDraft_(toAddr, subject, htmlBody) {
+  const opts = { htmlBody };
+  if (CONFIG.EMAIL.bcc && CONFIG.EMAIL.bcc.trim()) opts.bcc = CONFIG.EMAIL.bcc.trim();
+
+  if (CONFIG.EMAIL.draftOnly) {
+    GmailApp.createDraft(toAddr, subject, ' ', opts);
+  } else {
+    GmailApp.sendEmail(toAddr, subject, ' ', opts);
+  }
+}
+
+/* =========================
+   Utilities
+   ========================= */
+
+function shouldSendToday_(val, today) {
   if (val === true) return true;
-  const s = toStr(val).trim().toLowerCase();
+  const s = toStr_(val).trim().toLowerCase();
   if (['now','send','true','x','yes'].includes(s)) return true;
+
   const d = val instanceof Date ? new Date(val) : tryParseDate_(s);
   if (!d) return false;
-  normalizeToDate(d);
-  // Only send if the date in D is exactly today:
-  return d.getTime() === today.getTime();
+
+  normalizeToDate_(d);
+  return d.getTime() <= today.getTime();
 }
 
-// Safer local-midnight parsing for YYYY-MM-DD; otherwise fall back to Date()
-function tryParseDate_(s){
+function parseRecipients_(s) {
+  const clean = toStr_(s)
+    .replace(/[\n;]+/g, ',')
+    .replace(/\s+/g, '')
+    .replace(/^,|,$/g, '');
+  return clean;
+}
+
+function htmlTable_(rows, headers) {
+  const thead = headers
+    ? `<thead><tr>${headers.map(h=>`<th style="text-align:left;border:1px solid #ddd;padding:6px;background:#f8f8f8">${escapeHtml_(h)}</th>`).join('')}</tr></thead>`
+    : '';
+  const tbody = rows
+    .map(r => `<tr>${r.map(c=>`<td style="border:1px solid #ddd;padding:6px">${escapeHtml_(toStr_(c))}</td>`).join('')}</tr>`)
+    .join('');
+  return `<table style="border-collapse:collapse;margin:8px 0 16px 0">${thead}<tbody>${tbody}</tbody></table>`;
+}
+
+function tryParseDate_(s) {
   if (!s) return null;
-  const m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
-  if (m) return new Date(+m[1], +m[2]-1, +m[3]);
   const d = new Date(s);
   return isNaN(d) ? null : d;
 }
 
-function normalizeToDate(d){ d.setHours(0,0,0,0); }
-function toStr(v){ return v == null ? '' : String(v); }
-function escapeHtml_(s){ return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;'); }
-function formatIso_(d){ const p=n=>n<10?'0'+n:n; return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`; }
-function mode_(arr){ const m=new Map(); arr.forEach(v=>m.set(v,(m.get(v)||0)+1)); let best=null,c=-1; for (const [k,v] of m) if (v>c){best=k;c=v;} return best; }
+function normalizeToDate_(d) { d.setHours(0,0,0,0); }
 
-/* Optional: preview a specific row as a Draft */
+function toStr_(v) { return v == null ? '' : String(v); }
+
+function escapeHtml_(s) {
+  return String(s)
+    .replace(/&/g,'&amp;')
+    .replace(/</g,'&lt;')
+    .replace(/>/g,'&gt;')
+    .replace(/"/g,'&quot;')
+    .replace(/'/g,'&#39;');
+}
+
+function formatIso_(d) {
+  const p = n => (n < 10 ? '0' + n : '' + n);
+  return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+function mode_(arr) {
+  const m = new Map();
+  arr.forEach(v => m.set(v, (m.get(v) || 0) + 1));
+  let best = null, cnt = -1;
+  for (const [k, v] of m) if (v > cnt) { best = k; cnt = v; }
+  return best;
+}
+
+/* Optional: preview a single row as a Draft (doesn't mark SENT) */
 function previewRow(rowNumber){
   const sh = SpreadsheetApp.getActive().getSheetByName(CONFIG.SHEET_NAME);
-  const r = rowNumber;
-  const A = sh.getRange(r, CONFIG.COL.A).getValue();
-  const B = toStr(sh.getRange(r, CONFIG.COL.B).getValue());
-  const C = toStr(sh.getRange(r, CONFIG.COL.C).getValue());
+  const A = sh.getRange(rowNumber, CONFIG.COL.A).getValue();
+  const B = toStr_(sh.getRange(rowNumber, CONFIG.COL.B).getValue());
+  const C = toStr_(sh.getRange(rowNumber, CONFIG.COL.C).getValue());
 
-  const {subject: s0, htmlBody: b0} =
-    (String(A).toLowerCase()==='overview') ? composeOverviewEmail_(sh)
-                                           : composeHolidayEmail_(A,B,C);
+  const base = (String(A).toLowerCase() === 'overview')
+    ? composeOverviewEmail_(sh)
+    : composeHolidayEmail_(A, B, C);
 
-  const subj = sh.getRange(r, CONFIG.COL.E).getValue() || s0;
-  const body = sh.getRange(r, CONFIG.COL.F).getValue() || b0;
-  const to   = parseRecipients_(toStr(sh.getRange(r, CONFIG.COL.G).getValue())) || CONFIG.EMAIL.fallbackTo;
+  const subj = sh.getRange(rowNumber, CONFIG.COL.E).getValue() || base.subject;
+  const body = sh.getRange(rowNumber, CONFIG.COL.F).getValue() || base.htmlBody;
+  const to   = parseRecipients_(toStr_(sh.getRange(rowNumber, CONFIG.COL.G).getValue())) || CONFIG.EMAIL.fallbackTo;
 
   GmailApp.createDraft(to, subj, ' ', { htmlBody: body });
 }
