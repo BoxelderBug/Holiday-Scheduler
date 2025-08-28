@@ -1,0 +1,235 @@
+/**
+ * Holiday Email Automation for Adam's (with Subject/Body/Recipient overrides)
+ * Columns:
+ *  A Holiday | B Day | C Observed | D Send On | E SubjectOverride | F BodyOverride(HTML) | G Recipients | H Sent
+ *
+ * Changes:
+ * - shouldSendToday: now fires ONLY when D == today (exact date match)
+ * - Removed HR BCC from CONFIG and sendOrDraft_
+ * - parseRecipients_: robust multi-email parsing: commas/semicolons/newlines supported
+ */
+
+const CONFIG = {
+  SHEET_NAME: 'Sheet1',
+  HEADER_ROW: 1,
+  START_ROW: 2,
+  COL: { A:1, B:2, C:3, D:4, E:5, F:6, G:7, H:8 }, // note H = Sent
+  EMAIL: {
+    fallbackTo: 'company@yourdomain.com', // used if G is blank
+    draftOnly: false
+  },
+  OVERVIEW_TABLE_RANGE: 'A3:C9'
+};
+
+function runHolidayEmailer() {
+  const sh = SpreadsheetApp.getActive().getSheetByName(CONFIG.SHEET_NAME);
+  if (!sh) throw new Error(`Sheet "${CONFIG.SHEET_NAME}" not found.`);
+  const lastRow = sh.getLastRow();
+  if (lastRow < CONFIG.START_ROW) return;
+
+  const rng = sh.getRange(
+    CONFIG.START_ROW,
+    CONFIG.COL.A,
+    lastRow - CONFIG.START_ROW + 1,
+    CONFIG.COL.H
+  ).getValues();
+
+  const today = new Date(); normalizeToDate(today);
+
+  rng.forEach((row, i) => {
+    const r = CONFIG.START_ROW + i;
+
+    const holiday = toStr(row[CONFIG.COL.A - 1]).trim();
+    const dayStr  = toStr(row[CONFIG.COL.B - 1]).trim();
+    const obsStr  = toStr(row[CONFIG.COL.C - 1]).trim();
+    const sendVal = row[CONFIG.COL.D - 1];
+    const subjOv  = toStr(row[CONFIG.COL.E - 1]);
+    const bodyOv  = toStr(row[CONFIG.COL.F - 1]);
+    const recips  = toStr(row[CONFIG.COL.G - 1]);
+    const sentVal = toStr(row[CONFIG.COL.H - 1]);
+
+    if (!holiday) return;
+    if (sentVal) return; // already sent
+    if (holiday.toLowerCase() === 'juneteenth') return; // skip per request
+    if (!shouldSendToday(sendVal, today)) return;
+
+    // Build subject/body (or Overview special)
+    let subject, htmlBody;
+    if (holiday.toLowerCase() === 'overview') {
+      ({ subject, htmlBody } = composeOverviewEmail_(sh));
+    } else {
+      if (!dayStr || !obsStr) return;
+      ({ subject, htmlBody } = composeHolidayEmail_(holiday, dayStr, obsStr));
+    }
+
+    // Apply overrides
+    if (subjOv.trim()) subject = subjOv.trim();
+    if (bodyOv.trim()) htmlBody = bodyOv; // treat as raw HTML override
+
+    // Resolve recipients from column G (fallback if blank)
+    const toList = parseRecipients_(recips) || CONFIG.EMAIL.fallbackTo;
+
+    sendOrDraft_(toList, subject, htmlBody);
+
+    // mark sent in column H
+    sh.getRange(r, CONFIG.COL.H).setValue(`SENT ${formatIso_(new Date())}`);
+  });
+}
+
+/* ---------- Compose emails ---------- */
+
+function composeHolidayEmail_(holiday, dayStr, obsStr) {
+  const red = (txt) => `<span style="color:#d00;font-weight:700;">${escapeHtml_(txt)}</span>`;
+  let headline;
+
+  if (dayStr.includes('-') && obsStr.includes('-')) {
+    const [d1, d2] = dayStr.split('-').map(s => s.trim());
+    const [c1, c2] = obsStr.split('-').map(s => s.trim());
+    headline = `Adam's will be closed in observance of ${escapeHtml_(holiday)} from ${escapeHtml_(d1)}, ${red(c1)} - ${escapeHtml_(d2)}, ${red(c2)}.`;
+  } else {
+    headline = `Adam's will be closed in observance of ${escapeHtml_(holiday)} on ${escapeHtml_(dayStr)}, ${red(obsStr)}.`;
+  }
+
+  const subject = makeSubject_(holiday, dayStr, obsStr);
+  const htmlBody = `
+    <div style="font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.5">
+      <p>Hello everyone,</p>
+      <p>${headline}</p>
+      ${policyHtml_()}
+    </div>
+  `;
+  return { subject, htmlBody };
+}
+
+function composeOverviewEmail_(sheet) {
+  const values = sheet.getRange(CONFIG.OVERVIEW_TABLE_RANGE).getValues(); // A3:C9
+  const years = [];
+  values.forEach(r => {
+    const m = toStr(r[2]).match(/\b(19|20)\d{2}\b/);
+    if (m) years.push(m[0]);
+  });
+  const year = years.length ? mode_(years) : '';
+  const subject = `${year || ''} Holiday Overview`.trim();
+
+  const header = `<p>Hello everyone,</p><p>The following are dates of Adam's holidays in ${escapeHtml_(year)}.</p>`;
+  const table  = htmlTable_(values, ['Holiday','Day','Observed']);
+  const footer = `<p>Save or print this for reference. If you have questions, please contact HR.</p>`;
+
+  const htmlBody = `
+    <div style="font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.5">
+      ${header}
+      ${table}
+      ${footer}
+    </div>
+  `;
+  return { subject, htmlBody };
+}
+
+function makeSubject_(holiday, dayStr, obsStr) {
+  if (dayStr.includes('-') && obsStr.includes('-')) {
+    const [d1, d2] = dayStr.split('-').map(s => s.trim());
+    const [c1, c2] = obsStr.split('-').map(s => s.trim());
+    return `${holiday} Observed ${d1}, ${c1} - ${d2}, ${c2}`;
+  }
+  return `${holiday} Observed ${dayStr}, ${obsStr}`;
+}
+
+/* ---------- Send/Draft ---------- */
+
+function sendOrDraft_(toAddr, subject, htmlBody) {
+  const opts = { htmlBody };
+  // (HR BCC removed)
+  if (CONFIG.EMAIL.draftOnly) {
+    GmailApp.createDraft(toAddr, subject, ' ', opts);
+  } else {
+    GmailApp.sendEmail(toAddr, subject, ' ', opts);
+  }
+}
+
+/* ---------- Utilities ---------- */
+
+// Accepts commas, semicolons, or newlines; trims; returns a comma-joined string for Gmail
+function parseRecipients_(s) {
+  const parts = toStr(s).split(/[,\n;]+/).map(v => v.trim()).filter(Boolean);
+  return parts.length ? parts.join(',') : '';
+}
+
+function htmlTable_(rows, headers) {
+  const thead = headers
+    ? `<thead><tr>${headers.map(h=>`<th style="text-align:left;border:1px solid #ddd;padding:6px;background:#f8f8f8">${escapeHtml_(h)}</th>`).join('')}</tr></thead>`
+    : '';
+  const tbody = rows.map(r => `<tr>${r.map(c=>`<td style="border:1px solid #ddd;padding:6px">${escapeHtml_(toStr(c))}</td>`).join('')}</tr>`).join('');
+  return `<table style="border-collapse:collapse;margin:8px 0 16px 0">${thead}<tbody>${tbody}</tbody></table>`;
+}
+
+function policyHtml_() {
+  return `
+  <p><u><strong>Adam's Holiday Policy:</strong></u></p>
+
+  <p><strong>Regular Full-Time Hourly &amp; Salaried Employees:</strong></p>
+  <ul><li>You are granted paid holiday time off</li></ul>
+
+  <p><strong>Full-Time Fully Commissioned Techs:</strong></p>
+  <ul>
+    <li>You are granted the holiday day, but will not be paid. If you would like to be paid for the day, please use PTO.</li>
+    <li>Using your floating holiday will not grant a paid day.</li>
+  </ul>
+
+  <p><strong>Part-Time &amp; Seasonal Employees:</strong></p>
+  <ul><li>You are granted the holiday day, but will not be paid</li></ul>
+
+  <p><u><strong>Please Note:</strong></u></p>
+  <ul>
+    <li>PTO for holidays will not be counted as hours worked for the purposes of determining overtime</li>
+    <li>Non-Exempt employees who are required by management to work a holiday day will receive holiday pay plus pay at one and a half times their hourly rate for any hours worked</li>
+  </ul>
+
+  <p>If you have any questions about your schedule, please contact your manager. Any other questions, please let HR know.</p>
+  <p>Enjoy your long holiday weekend!</p>
+  `;
+}
+
+function shouldSendToday(val, today) {
+  if (val === true) return true;
+  const s = toStr(val).trim().toLowerCase();
+  if (['now','send','true','x','yes'].includes(s)) return true;
+  const d = val instanceof Date ? new Date(val) : tryParseDate_(s);
+  if (!d) return false;
+  normalizeToDate(d);
+  // Only send if the date in D is exactly today:
+  return d.getTime() === today.getTime();
+}
+
+// Safer local-midnight parsing for YYYY-MM-DD; otherwise fall back to Date()
+function tryParseDate_(s){
+  if (!s) return null;
+  const m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+  if (m) return new Date(+m[1], +m[2]-1, +m[3]);
+  const d = new Date(s);
+  return isNaN(d) ? null : d;
+}
+
+function normalizeToDate(d){ d.setHours(0,0,0,0); }
+function toStr(v){ return v == null ? '' : String(v); }
+function escapeHtml_(s){ return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;'); }
+function formatIso_(d){ const p=n=>n<10?'0'+n:n; return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`; }
+function mode_(arr){ const m=new Map(); arr.forEach(v=>m.set(v,(m.get(v)||0)+1)); let best=null,c=-1; for (const [k,v] of m) if (v>c){best=k;c=v;} return best; }
+
+/* Optional: preview a specific row as a Draft */
+function previewRow(rowNumber){
+  const sh = SpreadsheetApp.getActive().getSheetByName(CONFIG.SHEET_NAME);
+  const r = rowNumber;
+  const A = sh.getRange(r, CONFIG.COL.A).getValue();
+  const B = toStr(sh.getRange(r, CONFIG.COL.B).getValue());
+  const C = toStr(sh.getRange(r, CONFIG.COL.C).getValue());
+
+  const {subject: s0, htmlBody: b0} =
+    (String(A).toLowerCase()==='overview') ? composeOverviewEmail_(sh)
+                                           : composeHolidayEmail_(A,B,C);
+
+  const subj = sh.getRange(r, CONFIG.COL.E).getValue() || s0;
+  const body = sh.getRange(r, CONFIG.COL.F).getValue() || b0;
+  const to   = parseRecipients_(toStr(sh.getRange(r, CONFIG.COL.G).getValue())) || CONFIG.EMAIL.fallbackTo;
+
+  GmailApp.createDraft(to, subj, ' ', { htmlBody: body });
+}
